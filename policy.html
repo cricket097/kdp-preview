@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="ru" data-page="policy.html">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <meta name="referrer" content="no-referrer">
+  <!-- Страница не может ничего отправить наружу: запросы разрешены только к своему адресу и к расшифрованным данным в памяти. -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src blob: data:; connect-src 'self' blob:; base-uri 'none'; form-action 'none'">
+  <title>КДП — предварительный просмотр</title>
+  <link rel="icon" href="data:,">
+  <style>
+    :root { font-family: "Helvetica Neue", Helvetica, Arial, sans-serif; color: #111; line-height: 1.45; -webkit-text-size-adjust: 100% }
+    * { box-sizing: border-box }
+    body { margin: 0; min-height: 100vh; min-height: 100dvh; display: grid; place-items: center; padding: 24px; background: #fff }
+    main { width: min(100%, 420px) }
+    .mark { margin: 0 0 18px; font-size: 14px; letter-spacing: .08em; text-transform: uppercase; color: #575757 }
+    h1 { margin: 0 0 14px; font-size: clamp(30px, 8vw, 40px); line-height: 1.1; font-weight: 500; letter-spacing: -.02em }
+    p { margin: 0 0 28px; color: #575757 }
+    label { display: block; margin-bottom: 8px; font-size: 14px; color: #575757 }
+    input, button { width: 100%; height: 56px; font: inherit; border-radius: 0 }
+    input { padding: 0 16px; font-size: 18px; color: inherit; border: 1px solid #111; background: #fff }
+    button { margin-top: 12px; font-size: 17px; color: #fff; background: #111; border: 0; cursor: pointer }
+    button:disabled { opacity: .6; cursor: wait }
+    :focus-visible { outline: 2px solid #111; outline-offset: 3px }
+    #note { min-height: 1.45em; margin: 14px 0 0; color: #111 }
+    [hidden] { display: none !important }
+  </style>
+</head>
+<body>
+  <main id="gate" hidden>
+    <p class="mark">КДП</p>
+    <h1>Предварительный просмотр</h1>
+    <p>Введите пароль из сообщения, чтобы открыть сайт.</p>
+    <form novalidate>
+      <label for="password">Пароль</label>
+      <input id="password" name="password" type="text" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" enterkeyhint="go">
+      <button type="submit">Открыть сайт</button>
+    </form>
+    <p id="note" role="alert"></p>
+  </main>
+  <p id="wait" hidden>Загружаем сайт…</p>
+  <noscript><p>Для просмотра включите JavaScript.</p></noscript>
+  <script>
+  (() => {
+    'use strict';
+    const PAGE = document.documentElement.dataset.page;
+    const BIN = 'site.30556eb63c7c.bin';
+    const ITERATIONS = 600000;
+    const STORE = 'kdp-preview:key';
+    const gate = document.getElementById('gate');
+    const form = gate.querySelector('form');
+    const input = form.elements.password;
+    const button = form.querySelector('button');
+    const note = document.getElementById('note');
+    const say = text => { note.textContent = text; };
+
+    if (!window.crypto || !crypto.subtle) {
+      gate.hidden = false;
+      form.hidden = true;
+      say('Этот браузер не подходит. Откройте ссылку в Chrome, Safari или Яндекс Браузере.');
+      return;
+    }
+
+    // Файл начинает грузиться сразу, пока человек вводит пароль. После сбоя сети следующая попытка грузит заново.
+    let loading;
+    function load() {
+      loading = loading || fetch(BIN).then(response => {
+        if (!response.ok) throw new Error('HTTP ' + response.status);
+        return response.arrayBuffer();
+      }).catch(error => { loading = null; throw error; });
+      return loading;
+    }
+    load().catch(() => {});
+
+    // Формат файла: «KDP1» · соль 16 байт · вектор 12 байт · AES-256-GCM.
+    async function derive(password, buffer) {
+      const material = await crypto.subtle.importKey('raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveBits']);
+      return new Uint8Array(await crypto.subtle.deriveBits(
+        { name: 'PBKDF2', hash: 'SHA-256', salt: buffer.slice(4, 20), iterations: ITERATIONS }, material, 256));
+    }
+    async function decrypt(raw, buffer) {
+      const key = await crypto.subtle.importKey('raw', raw, 'AES-GCM', false, ['decrypt']);
+      return crypto.subtle.decrypt({ name: 'AES-GCM', iv: buffer.slice(20, 32) }, key, buffer.slice(32));
+    }
+    // Внутри: длина оглавления (4 байта), оглавление [[путь, тип, размер], …], затем файлы подряд.
+    function unpack(plain) {
+      const size = new DataView(plain).getUint32(0);
+      const index = JSON.parse(new TextDecoder().decode(new Uint8Array(plain, 4, size)));
+      const files = {};
+      let offset = 4 + size;
+      for (const [path, type, length] of index) {
+        files[path] = { type, bytes: new Uint8Array(plain, offset, length) };
+        offset += length;
+      }
+      return files;
+    }
+    function show(files) {
+      const urls = {};
+      let html = new TextDecoder().decode(files[PAGE].bytes);
+      for (const [path, file] of Object.entries(files)) {
+        if (path.endsWith('.html')) continue;
+        const url = URL.createObjectURL(new Blob([file.bytes], { type: file.type }));
+        urls['/' + path] = url;
+        html = html.split('"/' + path + '"').join('"' + url + '"');
+      }
+      html = html.replace('"__KDP_ASSETS__"', () => JSON.stringify(urls));
+      document.open();
+      document.write(html);
+      document.close();
+    }
+    const encode = bytes => btoa(String.fromCharCode(...bytes));
+    const decode = text => Uint8Array.from(atob(text), char => char.charCodeAt(0));
+    function saved(value) {
+      try {
+        if (value === undefined) return localStorage.getItem(STORE);
+        if (value === null) localStorage.removeItem(STORE);
+        else localStorage.setItem(STORE, value);
+      } catch { /* хранилище недоступно — просто спросим пароль снова */ }
+      return null;
+    }
+
+    let busy = false;
+    form.addEventListener('submit', async event => {
+      event.preventDefault();
+      // Телефон может поставить заглавную букву или пробел — на проверку это не влияет.
+      const password = input.value.normalize('NFKC').trim().toLowerCase();
+      if (busy || !password) return input.focus();
+      busy = button.disabled = true;
+      say('Открываем…');
+      try {
+        let buffer;
+        try {
+          buffer = await load();
+        } catch {
+          return say('Не удалось загрузить сайт. Проверьте соединение и попробуйте ещё раз.');
+        }
+        try {
+          const raw = await derive(password, buffer);
+          const files = unpack(await decrypt(raw, buffer));
+          saved(encode(raw));
+          show(files);
+        } catch {
+          say('Пароль не подошёл. Проверьте раскладку и попробуйте ещё раз.');
+          input.select();
+        }
+      } finally {
+        busy = button.disabled = false;
+      }
+    });
+
+    (async () => {
+      const key = saved();
+      const wait = document.getElementById('wait');
+      if (key) {
+        // Пароль уже вводили: пока архив грузится, показываем строку ожидания вместо пустого экрана.
+        wait.hidden = false;
+        try {
+          return show(unpack(await decrypt(decode(key), await load())));
+        } catch {
+          saved(null);
+        }
+      }
+      wait.hidden = true;
+      gate.hidden = false;
+      input.focus();
+    })();
+  })();
+  </script>
+</body>
+</html>
